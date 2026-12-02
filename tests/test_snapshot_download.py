@@ -4,10 +4,11 @@ import pickle
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 
 from huggingface_hub import CommitOperationAdd, HfApi, ResolvedRevision, hf_hub_download, snapshot_download
-from huggingface_hub._tree_cache import read_tree_cache
+from huggingface_hub._tree_cache import read_tree_cache, tree_cache_folder_for_local_dir
 from huggingface_hub.errors import (
     IncompleteSnapshotError,
     LocalEntryNotFoundError,
@@ -44,6 +45,54 @@ def test_tree_with_redacted_xet_hash_is_not_cached(tmp_path: Path):
 
     storage_folder = tmp_path / repo_folder_name(repo_id="user/repo", repo_type="model")
     assert read_tree_cache(str(storage_folder), COMMIT_HASH) is None
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_local_dir_reuses_shared_tree_cache(tmp_path: Path, dry_run: bool):
+    repo_id = "user/repo"
+    filename = "subdir/config.json"
+    content = b"{}"
+    etag = "a" * 40
+    requests = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == f"/api/models/{repo_id}/tree/{COMMIT_HASH}":
+            return httpx2.Response(200, json=[{"type": "file", "path": filename, "size": len(content), "oid": etag}])
+        assert request.url.path == f"/{repo_id}/resolve/{COMMIT_HASH}/{filename}"
+        if request.method == "HEAD":
+            return httpx2.Response(
+                200,
+                headers={"X-Repo-Commit": COMMIT_HASH, "ETag": etag, "Content-Length": str(len(content))},
+            )
+        assert request.method == "GET"
+        return httpx2.Response(200, content=content)
+
+    cache_dir = tmp_path / "cache"
+    local_dir = tmp_path / "export"
+    local_tree = tree_cache_folder_for_local_dir(str(local_dir))
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(respond)) as session,
+        patch.object(_http, "_GLOBAL_CLIENT", session),
+    ):
+        source = snapshot_download(repo_id, revision=COMMIT_HASH, cache_dir=cache_dir)
+        assert (Path(source) / filename).read_bytes() == content
+        requests.clear()
+        exported = snapshot_download(
+            repo_id, revision=COMMIT_HASH, cache_dir=cache_dir, local_dir=local_dir, dry_run=dry_run
+        )
+
+    assert ("GET", f"/api/models/{repo_id}/tree/{COMMIT_HASH}") not in requests
+    if dry_run:
+        assert len(exported) == 1
+        assert (exported[0].filename, exported[0].will_download) == (filename, False)
+        assert not (local_dir / filename).exists()
+        assert read_tree_cache(local_tree, COMMIT_HASH) is None
+    else:
+        assert exported == str(local_dir)
+        assert (local_dir / filename).read_bytes() == content
+        assert not (local_dir / filename).is_symlink()
+        assert filename in read_tree_cache(local_tree, COMMIT_HASH)
 
 
 def test_pinned_revision_offline_without_cached_tree(tmp_path: Path):

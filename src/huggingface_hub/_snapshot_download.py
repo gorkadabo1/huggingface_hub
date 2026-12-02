@@ -284,19 +284,23 @@ def snapshot_download(
                 commit_hash = repo_info.sha
             tree_entries = read_tree_cache(tree_cache_folder, commit_hash)
             if tree_entries is None:
-                tree_entries = {
-                    f.path: TreeCacheEntry(
-                        size=f.size,
-                        blob_id=f.blob_id,
-                        lfs_sha256=f.lfs.sha256 if f.lfs is not None else None,
-                        lfs_size=f.lfs.size if f.lfs is not None else None,
-                        xet_hash=f.xet_hash,
-                    )
-                    for f in api.list_repo_tree(
-                        repo_id=repo_id, recursive=True, revision=commit_hash, repo_type=repo_type
-                    )
-                    if isinstance(f, RepoFile)
-                }
+                if local_dir is not None and not force_download and not constants.HF_HUB_OFFLINE:
+                    # An earlier cache_dir download may already have listed this immutable commit.
+                    tree_entries = read_tree_cache(storage_folder, commit_hash)
+                if tree_entries is None:
+                    tree_entries = {
+                        f.path: TreeCacheEntry(
+                            size=f.size,
+                            blob_id=f.blob_id,
+                            lfs_sha256=f.lfs.sha256 if f.lfs is not None else None,
+                            lfs_size=f.lfs.size if f.lfs is not None else None,
+                            xet_hash=f.xet_hash,
+                        )
+                        for f in api.list_repo_tree(
+                            repo_id=repo_id, recursive=True, revision=commit_hash, repo_type=repo_type
+                        )
+                        if isinstance(f, RepoFile)
+                    }
                 if not dry_run:
                     write_tree_cache(tree_cache_folder, commit_hash, tree_entries)
         except httpx2.ProxyError:
